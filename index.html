@@ -7,19 +7,18 @@
 <link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;700;800&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <script type="module">
-  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-  import { getDatabase, ref, onValue, set, push, get, update, remove } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/12.10.0/firebase-app.js";
+  import { getDatabase, ref, onValue, set, push, get, update, remove } from "https://www.gstatic.com/firebasejs/12.10.0/firebase-database.js";
 
-  // ── FIREBASE CONFIG (free Realtime DB) ──
-  // Students: replace with your own Firebase config from console.firebase.google.com
   const firebaseConfig = {
-    apiKey: "AIzaSyDemo-ReplaceWithYours",
-    authDomain: "parallel-realms-demo.firebaseapp.com",
-    databaseURL: "https://parallel-realms-demo-default-rtdb.firebaseio.com",
-    projectId: "parallel-realms-demo",
-    storageBucket: "parallel-realms-demo.appspot.com",
-    messagingSenderId: "000000000000",
-    appId: "1:000000000000:web:0000000000000000"
+    apiKey: "AIzaSyAoDGtBPGHn0T1xdHM8IhWR8S5gfJSZGTs",
+    authDomain: "parallel-realms.firebaseapp.com",
+    databaseURL: "https://parallel-realms-default-rtdb.asia-southeast1.firebasedatabase.app",
+    projectId: "parallel-realms",
+    storageBucket: "parallel-realms.firebasestorage.app",
+    messagingSenderId: "418573423176",
+    appId: "1:418573423176:web:92b17accafc82e0948be7d",
+    measurementId: "G-Q3ZWM7750H"
   };
 
   // ── PLAYER URL ──
