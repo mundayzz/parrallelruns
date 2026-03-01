@@ -1,0 +1,572 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Parallel Realms — Join</title>
+<link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;700;800&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+  import { getDatabase, ref, onValue, set, push, update, get } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
+
+  const firebaseConfig = {
+    apiKey: "AIzaSyDemo-ReplaceWithYours",
+    authDomain: "parallel-realms-demo.firebaseapp.com",
+    databaseURL: "https://parallel-realms-demo-default-rtdb.firebaseio.com",
+    projectId: "parallel-realms-demo",
+    storageBucket: "parallel-realms-demo.appspot.com",
+    messagingSenderId: "000000000000",
+    appId: "1:000000000000:web:0000000000000000"
+  };
+
+  const COLORS = ['#FF6B6B','#FFD93D','#6BCB77','#4D96FF','#FF922B','#CC5DE8','#20C997','#F06595','#74C0FC','#A9E34B'];
+  const SHAPES = ['circle','square','triangle','diamond'];
+
+  let db, app;
+  let SESSION = new URLSearchParams(window.location.search).get('session') || 'DEMO';
+  let playerId = 'player_' + Math.random().toString(36).substr(2,9);
+  let playerData = {};
+  let currentPhase = 'join';
+  let currentLevel = 0;
+  let myColor = COLORS[Math.floor(Math.random()*COLORS.length)];
+  let myShape = SHAPES[Math.floor(Math.random()*SHAPES.length)];
+  let isDemo = SESSION === 'DEMO';
+
+  window.addEventListener('load', () => {
+    document.getElementById('session-display').textContent = SESSION;
+
+    // Try Firebase
+    try {
+      if (firebaseConfig.apiKey !== "AIzaSyDemo-ReplaceWithYours") {
+        app = initializeApp(firebaseConfig);
+        db = getDatabase(app);
+      } else {
+        isDemo = true;
+      }
+    } catch(e) { isDemo = true; }
+
+    // Joystick
+    initJoystick();
+  });
+
+  window.submitName = function() {
+    const name = document.getElementById('name-input').value.trim();
+    if (!name) { document.getElementById('name-input').focus(); return; }
+    playerData = { name, color: myColor, shape: myShape, phase: 'lobby' };
+    
+    if (!isDemo && db) {
+      set(ref(db, `sessions/${SESSION}/players/${playerId}`), playerData);
+      listenSession();
+    } else {
+      // Demo mode — just proceed locally
+      showLobby(name);
+    }
+
+    document.getElementById('join-screen').style.display = 'none';
+    document.getElementById('lobby-screen').style.display = 'flex';
+    document.getElementById('my-name-display').textContent = name;
+    document.getElementById('my-avatar-preview').style.background = myColor;
+    document.getElementById('my-shape-label').textContent = myShape;
+  };
+
+  function showLobby(name) {
+    // In demo, simulate game start after a delay
+    setTimeout(() => startTaskUI(0), 5000);
+  }
+
+  function listenSession() {
+    if (!db) return;
+    onValue(ref(db, `sessions/${SESSION}`), snap => {
+      const data = snap.val();
+      if (!data) return;
+      
+      if (data.phase === 'playing' && currentPhase !== 'playing') {
+        currentPhase = 'playing';
+        currentLevel = data.level || 0;
+        startTaskUI(currentLevel);
+      }
+      if (data.phase === 'hidden_question') {
+        showHiddenQuestion(data.hiddenQuestion, currentLevel);
+      }
+      if (data.phase === 'reveal_show') {
+        showRevealWait();
+      }
+      if (data.phase === 'results') {
+        showResultsWait(data.results);
+      }
+      if (data.phase === 'playing' && data.level !== currentLevel) {
+        currentLevel = data.level;
+        startTaskUI(currentLevel);
+      }
+    });
+  }
+
+  const TASK_UIS = [
+    {
+      // Task 1: Count
+      render: () => `
+        <div class="task-prompt">Watch the shapes on the big screen.</div>
+        <div class="task-big">Count how many times a <span class="highlight-white">white shape</span> touches the center ring.</div>
+        <div class="task-note">Tap submit when the timer ends.</div>
+        <div class="count-controls">
+          <button class="count-btn minus" onclick="changeCount(-1)">−</button>
+          <div class="count-display" id="count-val">0</div>
+          <button class="count-btn plus" onclick="changeCount(1)">+</button>
+        </div>
+        <button class="submit-btn" onclick="submitCount()">Submit Count</button>
+      `,
+      init: () => { window._count = 0; }
+    },
+    {
+      // Task 2: Change blindness
+      render: () => `
+        <div class="task-prompt">Study the scene on the big screen carefully.</div>
+        <div class="task-big">A flash will happen. After it, tell us: <span class="highlight-white">what changed?</span></div>
+        <div class="task-note">Report what you noticed.</div>
+        <div class="choice-grid" id="change-choices">
+          <button class="choice-btn" onclick="submitChange('color')">A color changed</button>
+          <button class="choice-btn" onclick="submitChange('position')">Something moved</button>
+          <button class="choice-btn" onclick="submitChange('count')">Something appeared/disappeared</button>
+          <button class="choice-btn" onclick="submitChange('nothing')">Nothing changed</button>
+        </div>
+      `,
+      init: () => {}
+    },
+    {
+      // Task 3: Navigate — joystick
+      render: () => `
+        <div class="task-prompt">Your avatar is on the big screen.</div>
+        <div class="task-big">Navigate to the <span class="highlight-yellow">EXIT</span>.</div>
+        <div class="task-note">Use the joystick below to move.</div>
+        <div class="joystick-area" id="joystick-wrap">
+          <div class="joystick-base" id="joystick-base">
+            <div class="joystick-nub" id="joystick-nub"></div>
+          </div>
+        </div>
+        <div style="color:#444;font-size:0.7rem;text-align:center;margin-top:0.5rem">Drag to move your avatar</div>
+      `,
+      init: () => { activateJoystick(); }
+    },
+    {
+      // Task 4: Dual task
+      render: () => `
+        <div class="task-prompt">Two things are happening simultaneously.</div>
+        <div class="task-big">Count the <span class="highlight-white">moving white dots</span> on screen.</div>
+        <div class="task-note">AND try to notice any environmental changes.</div>
+        <div class="count-controls">
+          <button class="count-btn minus" onclick="changeCount(-1)">−</button>
+          <div class="count-display" id="count-val">0</div>
+          <button class="count-btn plus" onclick="changeCount(1)">+</button>
+        </div>
+        <button class="submit-btn" onclick="submitDual()">Submit</button>
+      `,
+      init: () => { window._count = 0; }
+    },
+  ];
+
+  function startTaskUI(idx) {
+    document.getElementById('lobby-screen').style.display = 'none';
+    document.getElementById('question-screen').style.display = 'none';
+    document.getElementById('waiting-screen').style.display = 'none';
+    document.getElementById('task-screen').style.display = 'flex';
+    document.getElementById('task-number').textContent = `TASK ${idx+1} OF 4`;
+    
+    const ui = TASK_UIS[idx];
+    document.getElementById('task-content').innerHTML = ui.render();
+    ui.init();
+    currentLevel = idx;
+  }
+
+  // Count
+  window.changeCount = function(delta) {
+    window._count = Math.max(0, (window._count||0) + delta);
+    const el = document.getElementById('count-val');
+    if(el) el.textContent = window._count;
+  };
+
+  window.submitCount = function() {
+    submitResponse({ type:'count', answer: window._count, level: currentLevel });
+    showHiddenQuestion("Did you notice anything else on the screen — any shape or color that seemed out of place?", currentLevel);
+  };
+
+  window.submitChange = function(answer) {
+    submitResponse({ type:'change', answer, level: currentLevel });
+    showHiddenQuestion("Which specific object changed? (If you said nothing, what made you sure?)", currentLevel);
+  };
+
+  window.submitDual = function() {
+    submitResponse({ type:'dual', answer: window._count, level: currentLevel });
+    showHiddenQuestion("How many times did the background pattern on the big screen change while you were counting?", currentLevel);
+  };
+
+  function showHiddenQuestion(question, level) {
+    document.getElementById('task-screen').style.display = 'none';
+    document.getElementById('question-screen').style.display = 'flex';
+    document.getElementById('hidden-question-text').textContent = question;
+    window._currentHiddenLevel = level;
+  }
+
+  window.submitHiddenAnswer = function(saw) {
+    submitResponse({ type:'hidden', sawHidden: saw, hiddenAnswer: saw?'yes':'no', level: window._currentHiddenLevel });
+    document.getElementById('question-screen').style.display = 'none';
+    document.getElementById('waiting-screen').style.display = 'flex';
+    document.getElementById('waiting-msg').textContent = "Good — waiting for the big screen...";
+  };
+
+  function showRevealWait() {
+    document.getElementById('question-screen').style.display = 'none';
+    document.getElementById('task-screen').style.display = 'none';
+    document.getElementById('waiting-screen').style.display = 'flex';
+    document.getElementById('waiting-msg').textContent = "Look at the big screen for the reveal!";
+  }
+
+  function showResultsWait(results) {
+    document.getElementById('waiting-screen').style.display = 'none';
+    document.getElementById('results-screen').style.display = 'flex';
+    if (results) {
+      document.getElementById('results-list').innerHTML = results.map((r,i) => `
+        <div class="mini-result">
+          <div class="mini-task">TASK ${i+1}</div>
+          <div class="mini-concept">${r.label}</div>
+          <div class="mini-pct" style="color:${r.missedPct>60?'#FF6B6B':r.missedPct>30?'#FFD93D':'#6BCB77'}">${r.missedPct}% missed</div>
+        </div>
+      `).join('');
+    }
+  }
+
+  function submitResponse(data) {
+    if (!isDemo && db) {
+      set(ref(db, `sessions/${SESSION}/responses/${playerId}`), { ...data, playerId, timestamp: Date.now() });
+    }
+    // demo: no-op, just proceed
+  }
+
+  // JOYSTICK
+  let joystickActive = false;
+  let joystickOrigin = {x:0,y:0};
+  let joystickVec = {x:0,y:0};
+
+  function initJoystick() {
+    // Will be activated per task
+  }
+
+  function activateJoystick() {
+    setTimeout(() => {
+      const base = document.getElementById('joystick-base');
+      const nub = document.getElementById('joystick-nub');
+      if (!base || !nub) return;
+
+      const handleStart = (e) => {
+        joystickActive = true;
+        const touch = e.touches ? e.touches[0] : e;
+        const rect = base.getBoundingClientRect();
+        joystickOrigin = { x: rect.left + rect.width/2, y: rect.top + rect.height/2 };
+      };
+      const handleMove = (e) => {
+        if (!joystickActive) return;
+        e.preventDefault();
+        const touch = e.touches ? e.touches[0] : e;
+        const dx = touch.clientX - joystickOrigin.x;
+        const dy = touch.clientY - joystickOrigin.y;
+        const dist = Math.min(Math.hypot(dx,dy), 45);
+        const angle = Math.atan2(dy, dx);
+        const nx = Math.cos(angle)*dist;
+        const ny = Math.sin(angle)*dist;
+        nub.style.transform = `translate(calc(-50% + ${nx}px), calc(-50% + ${ny}px))`;
+        joystickVec = { x: nx/45, y: ny/45 };
+        sendMovement(joystickVec);
+      };
+      const handleEnd = () => {
+        joystickActive = false;
+        nub.style.transform = 'translate(-50%, -50%)';
+        joystickVec = {x:0,y:0};
+      };
+
+      base.addEventListener('touchstart', handleStart, {passive:false});
+      base.addEventListener('touchmove', handleMove, {passive:false});
+      base.addEventListener('touchend', handleEnd);
+      base.addEventListener('mousedown', handleStart);
+      window.addEventListener('mousemove', handleMove);
+      window.addEventListener('mouseup', handleEnd);
+    }, 200);
+  }
+
+  function sendMovement(vec) {
+    if (!isDemo && db) {
+      update(ref(db, `sessions/${SESSION}/players/${playerId}`), { vx: vec.x * 2.5, vy: vec.y * 2.5 });
+    }
+  }
+</script>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#08080f;--surface:#0f0f1e;--accent:#FF6B6B;--accent2:#4D96FF;
+  --text:#f0f0f0;--muted:#666;--border:rgba(255,255,255,0.08);
+}
+body{
+  background:var(--bg);color:var(--text);
+  font-family:'Space Mono',monospace;
+  min-height:100vh;overflow-x:hidden;
+  display:flex;flex-direction:column;
+  -webkit-tap-highlight-color:transparent;
+}
+
+/* ALL SCREENS */
+.screen{
+  min-height:100vh;width:100%;
+  display:none;flex-direction:column;
+  align-items:center;justify-content:center;
+  padding:2rem 1.5rem;
+  text-align:center;
+}
+
+/* JOIN SCREEN */
+#join-screen{display:flex}
+.join-logo{
+  font-family:'Syne',sans-serif;font-size:1.5rem;font-weight:800;
+  background:linear-gradient(90deg,var(--accent),var(--accent2));
+  -webkit-background-clip:text;-webkit-text-fill-color:transparent;
+  margin-bottom:0.5rem;
+}
+.join-session{font-size:0.7rem;letter-spacing:0.2em;color:#444;margin-bottom:2.5rem}
+.join-session span{color:#888}
+
+.avatar-preview{
+  width:80px;height:80px;border-radius:50%;
+  margin:0 auto 0.5rem;
+  box-shadow:0 0 30px currentColor;
+  transition:background 0.3s;
+}
+.shape-name{font-size:0.65rem;letter-spacing:0.15em;color:#555;margin-bottom:2rem}
+
+.name-field{
+  width:100%;max-width:300px;
+  background:rgba(255,255,255,0.06);
+  border:1px solid var(--border);
+  border-radius:12px;padding:0.9rem 1.2rem;
+  color:white;font-family:'Syne',sans-serif;font-size:1.1rem;
+  text-align:center;outline:none;
+  transition:border-color 0.2s;margin-bottom:1rem;
+}
+.name-field:focus{border-color:rgba(255,107,107,0.4)}
+.name-field::placeholder{color:#333}
+
+.join-btn{
+  width:100%;max-width:300px;
+  background:linear-gradient(135deg,var(--accent),var(--accent2));
+  border:none;border-radius:50px;
+  padding:0.9rem;color:white;
+  font-family:'Syne',sans-serif;font-weight:800;font-size:1rem;
+  cursor:pointer;transition:all 0.2s;
+}
+.join-btn:active{transform:scale(0.97)}
+
+/* LOBBY */
+#lobby-screen{display:none}
+.lobby-avatar{
+  width:90px;height:90px;border-radius:50%;
+  margin:0 auto 1rem;
+  animation:float 3s ease-in-out infinite;
+}
+@keyframes float{0%,100%{transform:translateY(0)}50%{transform:translateY(-10px)}}
+.lobby-name{font-family:'Syne',sans-serif;font-size:1.3rem;font-weight:800;margin-bottom:0.5rem}
+.lobby-status{color:#555;font-size:0.75rem;letter-spacing:0.15em;margin-bottom:2rem}
+.waiting-dots{display:flex;gap:0.5rem;justify-content:center;margin-bottom:2rem}
+.waiting-dot{
+  width:8px;height:8px;border-radius:50%;background:#333;
+  animation:dotPulse 1.5s ease-in-out infinite;
+}
+.waiting-dot:nth-child(2){animation-delay:0.2s}
+.waiting-dot:nth-child(3){animation-delay:0.4s}
+@keyframes dotPulse{0%,100%{background:#333;transform:scale(1)}50%{background:#FF6B6B;transform:scale(1.3)}}
+.lobby-tip{
+  background:rgba(255,255,255,0.04);border:1px solid var(--border);
+  border-radius:12px;padding:1rem 1.5rem;max-width:280px;
+  font-size:0.75rem;color:#555;line-height:1.7;font-family:'Syne',sans-serif;
+}
+
+/* TASK SCREEN */
+#task-screen{display:none;padding:2rem 1.5rem;justify-content:flex-start;padding-top:3rem}
+.task-number{font-size:0.65rem;letter-spacing:0.25em;color:#444;margin-bottom:1rem}
+.task-prompt{font-size:0.8rem;color:#666;margin-bottom:0.75rem;font-family:'Syne',sans-serif}
+.task-big{font-family:'Syne',sans-serif;font-size:1.15rem;font-weight:700;line-height:1.5;margin-bottom:0.75rem;color:white}
+.task-note{font-size:0.7rem;color:#555;margin-bottom:2rem}
+.highlight-white{color:white;text-decoration:underline;text-decoration-color:rgba(255,255,255,0.3)}
+.highlight-yellow{color:#FFD93D}
+
+/* COUNT CONTROLS */
+.count-controls{display:flex;align-items:center;gap:2rem;margin-bottom:1.5rem}
+.count-btn{
+  width:60px;height:60px;border-radius:50%;border:none;
+  font-size:1.8rem;font-weight:700;cursor:pointer;
+  transition:all 0.15s;
+}
+.count-btn.minus{background:rgba(255,107,107,0.2);color:var(--accent)}
+.count-btn.plus{background:rgba(77,150,255,0.2);color:var(--accent2)}
+.count-btn:active{transform:scale(0.9)}
+.count-display{font-family:'Syne',sans-serif;font-size:3rem;font-weight:800;min-width:80px;text-align:center}
+
+.submit-btn{
+  width:100%;max-width:280px;
+  background:linear-gradient(135deg,var(--accent),var(--accent2));
+  border:none;border-radius:50px;padding:0.9rem;
+  color:white;font-family:'Syne',sans-serif;font-weight:800;font-size:0.9rem;
+  cursor:pointer;transition:all 0.2s;
+}
+.submit-btn:active{transform:scale(0.97)}
+
+/* CHOICES */
+.choice-grid{display:flex;flex-direction:column;gap:0.75rem;width:100%;max-width:320px;margin-bottom:1.5rem}
+.choice-btn{
+  background:rgba(255,255,255,0.05);border:1px solid var(--border);
+  border-radius:12px;padding:0.9rem 1rem;
+  color:#ccc;font-family:'Syne',sans-serif;font-size:0.9rem;
+  cursor:pointer;transition:all 0.2s;text-align:left;
+}
+.choice-btn:active{background:rgba(255,107,107,0.15);border-color:rgba(255,107,107,0.4);color:white}
+
+/* JOYSTICK */
+.joystick-area{
+  display:flex;align-items:center;justify-content:center;
+  width:200px;height:200px;margin:1rem auto;
+}
+.joystick-base{
+  width:160px;height:160px;border-radius:50%;
+  background:rgba(255,255,255,0.05);
+  border:2px solid rgba(255,255,255,0.1);
+  position:relative;cursor:pointer;
+  touch-action:none;
+}
+.joystick-nub{
+  position:absolute;top:50%;left:50%;
+  transform:translate(-50%,-50%);
+  width:60px;height:60px;border-radius:50%;
+  background:linear-gradient(135deg,var(--accent),var(--accent2));
+  box-shadow:0 0 20px rgba(255,107,107,0.4);
+  pointer-events:none;transition:transform 0.05s;
+}
+
+/* HIDDEN QUESTION */
+#question-screen{display:none}
+.question-context{
+  background:rgba(255,107,107,0.08);border:1px solid rgba(255,107,107,0.2);
+  border-radius:12px;padding:1rem 1.5rem;
+  font-size:0.8rem;color:#FF922B;margin-bottom:1.5rem;max-width:300px;
+}
+.question-text{font-family:'Syne',sans-serif;font-size:1.1rem;font-weight:700;margin-bottom:2rem;line-height:1.5;color:white}
+.yn-buttons{display:flex;gap:1rem;width:100%;max-width:300px}
+.yn-btn{
+  flex:1;padding:1rem;border-radius:14px;border:none;
+  font-family:'Syne',sans-serif;font-weight:800;font-size:1rem;cursor:pointer;
+  transition:all 0.2s;
+}
+.yn-btn.yes{background:rgba(107,203,119,0.2);color:#6BCB77;border:1px solid rgba(107,203,119,0.3)}
+.yn-btn.no{background:rgba(255,107,107,0.2);color:var(--accent);border:1px solid rgba(255,107,107,0.3)}
+.yn-btn:active{transform:scale(0.96)}
+
+/* WAITING */
+#waiting-screen{display:none}
+.waiting-icon{font-size:3rem;margin-bottom:1rem;animation:pulse 2s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:0.5;transform:scale(1)}50%{opacity:1;transform:scale(1.1)}}
+#waiting-msg{font-family:'Syne',sans-serif;font-size:1rem;font-weight:700;color:white;margin-bottom:0.5rem}
+.waiting-sub{font-size:0.75rem;color:#555}
+
+/* RESULTS */
+#results-screen{display:none;padding:2rem 1.5rem}
+.results-header{font-family:'Syne',sans-serif;font-size:1.3rem;font-weight:800;margin-bottom:0.5rem}
+.results-reveal-sub{font-size:0.7rem;color:#555;letter-spacing:0.15em;margin-bottom:2rem}
+#results-list{width:100%;max-width:320px;display:flex;flex-direction:column;gap:1rem}
+.mini-result{
+  background:rgba(255,255,255,0.04);border:1px solid var(--border);
+  border-radius:12px;padding:1rem 1.2rem;text-align:left;
+}
+.mini-task{font-size:0.6rem;letter-spacing:0.2em;color:#444;margin-bottom:0.2rem}
+.mini-concept{font-family:'Syne',sans-serif;font-size:0.95rem;font-weight:700;color:white;margin-bottom:0.3rem}
+.mini-pct{font-size:0.8rem;font-weight:700}
+</style>
+</head>
+<body>
+
+<!-- JOIN SCREEN -->
+<div class="screen" id="join-screen">
+  <div class="join-logo">PARALLEL REALMS</div>
+  <div class="join-session">SESSION <span id="session-display">----</span></div>
+
+  <div class="avatar-preview" id="join-avatar-preview" style="background:#FF6B6B"></div>
+  <div class="shape-name">Your avatar shape: <span id="shape-preview">circle</span></div>
+
+  <input class="name-field" id="name-input" type="text" placeholder="Enter your name" maxlength="12" autocomplete="off"
+    onkeydown="if(event.key==='Enter')submitName()">
+  <button class="join-btn" onclick="submitName()">Join →</button>
+
+  <div style="margin-top:2rem;font-size:0.65rem;color:#333;max-width:260px;line-height:1.8">
+    Your name and avatar will appear live on the class screen. No account needed.
+  </div>
+</div>
+
+<!-- LOBBY SCREEN -->
+<div class="screen" id="lobby-screen">
+  <div class="lobby-avatar" id="my-avatar-preview" style="background:#FF6B6B"></div>
+  <div class="lobby-name" id="my-name-display">Player</div>
+  <div class="lobby-status">CONNECTED · <span id="my-shape-label">circle</span></div>
+  <div class="waiting-dots">
+    <div class="waiting-dot"></div><div class="waiting-dot"></div><div class="waiting-dot"></div>
+  </div>
+  <div style="color:#555;font-size:0.75rem;margin-bottom:2rem">Waiting for the host to start the experiment...</div>
+  <div class="lobby-tip">
+    You'll receive task instructions here.<br>
+    Keep your phone visible — you'll need it throughout.<br><br>
+    <strong style="color:#888">Don't discuss answers with others during tasks.</strong>
+  </div>
+</div>
+
+<!-- TASK SCREEN -->
+<div class="screen" id="task-screen">
+  <div class="task-number" id="task-number">TASK 1 OF 4</div>
+  <div id="task-content"></div>
+</div>
+
+<!-- HIDDEN QUESTION SCREEN -->
+<div class="screen" id="question-screen">
+  <div class="question-context">⚡ Quick follow-up question</div>
+  <div class="question-text" id="hidden-question-text"></div>
+  <div class="yn-buttons">
+    <button class="yn-btn yes" onclick="submitHiddenAnswer(true)">Yes, I noticed</button>
+    <button class="yn-btn no" onclick="submitHiddenAnswer(false)">No / Not sure</button>
+  </div>
+</div>
+
+<!-- WAITING SCREEN -->
+<div class="screen" id="waiting-screen">
+  <div class="waiting-icon">👁</div>
+  <div id="waiting-msg">Watch the big screen...</div>
+  <div class="waiting-sub">Results are being revealed</div>
+</div>
+
+<!-- RESULTS SCREEN -->
+<div class="screen" id="results-screen">
+  <div class="results-header">Here's what we tested</div>
+  <div class="results-reveal-sub">EACH TASK WAS MEASURING SOMETHING DIFFERENT</div>
+  <div id="results-list">
+    <div style="color:#444;font-size:0.75rem">Loading results from the host screen...</div>
+  </div>
+  <div style="margin-top:2rem;font-size:0.7rem;color:#333">
+    Thanks for participating in the experiment.
+  </div>
+</div>
+
+<script>
+// Set avatar color from assigned COLORS
+document.addEventListener('DOMContentLoaded',()=>{
+  const colors = ['#FF6B6B','#FFD93D','#6BCB77','#4D96FF','#FF922B','#CC5DE8','#20C997','#F06595'];
+  const shapes = ['circle','square','triangle','diamond'];
+  const myColor = colors[Math.floor(Math.random()*colors.length)];
+  const myShape = shapes[Math.floor(Math.random()*shapes.length)];
+  const prev = document.getElementById('join-avatar-preview');
+  if(prev) { prev.style.background = myColor; prev.style.boxShadow = `0 0 30px ${myColor}66`; }
+  const sl = document.getElementById('shape-preview');
+  if(sl) sl.textContent = myShape;
+});
+</script>
+</body>
+</html>

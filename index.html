@@ -1,0 +1,916 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Parallel Realms — Host Display</title>
+<link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;700;800&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+  import { getDatabase, ref, onValue, set, push, get, update, remove } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
+
+  // ── FIREBASE CONFIG (free Realtime DB) ──
+  // Students: replace with your own Firebase config from console.firebase.google.com
+  const firebaseConfig = {
+    apiKey: "AIzaSyDemo-ReplaceWithYours",
+    authDomain: "parallel-realms-demo.firebaseapp.com",
+    databaseURL: "https://parallel-realms-demo-default-rtdb.firebaseio.com",
+    projectId: "parallel-realms-demo",
+    storageBucket: "parallel-realms-demo.appspot.com",
+    messagingSenderId: "000000000000",
+    appId: "1:000000000000:web:0000000000000000"
+  };
+
+  // ── PLAYER URL ──
+  // After uploading to Netlify, paste your player.html URL here:
+  // e.g. "https://your-site.netlify.app/player.html"
+  const PLAYER_URL = window.location.href.includes('netlify') || window.location.href.includes('vercel') || window.location.href.includes('github')
+    ? window.location.href.replace('host.html', 'player.html')
+    : window.location.href.replace('host.html', 'player.html');
+  // ↑ If QR still shows wrong URL, replace the line above with just:
+  // const PLAYER_URL = "https://YOUR-SITE.netlify.app/player.html";
+
+  // SESSION CODE - change per class session
+  const SESSION = "ROOM" + Math.floor(Math.random()*9000+1000);
+  
+  let app, db;
+  let players = {};
+  let gameState = { phase: 'lobby', level: 0, realm: 'A', taskStartTime: 0 };
+  let canvas, ctx, W, H;
+  let animFrame;
+  let responses = {};
+  let levelResults = [];
+
+  const COLORS = ['#FF6B6B','#FFD93D','#6BCB77','#4D96FF','#FF922B','#CC5DE8','#20C997','#F06595','#74C0FC','#A9E34B','#FF8787','#63E6BE'];
+  const AVATAR_SHAPES = ['circle','square','triangle','diamond','pentagon'];
+
+  // ── LEVELS ──
+  const LEVELS = [
+    {
+      // INATTENTIONAL BLINDNESS
+      duration: 45,
+      instruction: "Count how many times the WHITE shapes touch the center ring.",
+      subInstruction: "Tap your count when the timer ends.",
+      taskType: 'count',
+      correctAnswer: null, // computed dynamically
+      hiddenEvent: "A shape of a different color drifted through the screen",
+      hiddenQuestion: "Did you notice anything unusual on screen besides the white shapes?",
+      revealLabel: "Inattentional Blindness",
+      revealExplanation: "While you counted white shapes, a slow-moving green triangle drifted across the screen for 4 seconds. Most people focused on the task never saw it — their attention was allocated elsewhere.",
+      difficulty: 'covert',
+    },
+    {
+      // CHANGE BLINDNESS
+      duration: 40,
+      instruction: "Memorize this scene carefully. You'll be asked what changed.",
+      subInstruction: "A brief flash will occur. Identify what changed.",
+      taskType: 'change',
+      correctAnswer: 'position',
+      hiddenEvent: "One avatar's color changed during the flash",
+      hiddenQuestion: "Which avatar changed?",
+      revealLabel: "Change Blindness",
+      revealExplanation: "During the 300ms 'flash', one avatar silently changed color. Even though you were told something would change, most people either identified the wrong object or missed it entirely — we don't store complete visual scenes in memory.",
+      difficulty: 'covert',
+    },
+    {
+      // FOCALISM / SALIENCY TRAP
+      duration: 50,
+      instruction: "Find the exit. Navigate your avatar to it.",
+      subInstruction: "Move using the arrows on your phone.",
+      taskType: 'navigate',
+      correctAnswer: 'small_exit',
+      hiddenEvent: "The large glowing exit was a decoy",
+      hiddenQuestion: "Which exit did you go to first?",
+      revealLabel: "Focalism & Saliency Bias",
+      revealExplanation: "The large glowing door attracted 85% of players first — but it was a decoy. The real exit was a small, dim doorway in the corner. Your brain's saliency map prioritized size and brightness, making you overlook the actual solution.",
+      difficulty: 'covert',
+    },
+    {
+      // BOUNDED AWARENESS (DUAL TASK)
+      duration: 60,
+      instruction: "Two tasks are happening simultaneously. Do both.",
+      subInstruction: "Track the count AND notice any environmental changes.",
+      taskType: 'dual',
+      correctAnswer: null,
+      hiddenEvent: "The background pattern changed 3 times while you counted",
+      hiddenQuestion: "How many times did the background pattern change?",
+      revealLabel: "Bounded Awareness",
+      revealExplanation: "You were counting moving dots — but the background pattern shifted 3 times. Your working memory was saturated by the counting task, leaving no capacity to encode background changes. This is Bounded Awareness: the edge of your cognitive spotlight.",
+      difficulty: 'covert',
+    },
+  ];
+
+  window.addEventListener('load', async () => {
+    canvas = document.getElementById('arena');
+    ctx = canvas.getContext('2d');
+    resizeCanvas();
+    window.addEventListener('resize', resizeCanvas);
+
+    // Try Firebase connection
+    try {
+      app = initializeApp(firebaseConfig);
+      db = getDatabase(app);
+      
+      // Show demo mode notice if Firebase not configured
+      if (firebaseConfig.apiKey === "AIzaSyDemo-ReplaceWithYours") {
+        showDemoMode();
+        return;
+      }
+
+      await initSession();
+      listenPlayers();
+      listenResponses();
+    } catch(e) {
+      showDemoMode();
+    }
+
+    renderLoop();
+  });
+
+  function showDemoMode() {
+    document.getElementById('firebase-notice').style.display = 'flex';
+    // Run in demo mode with simulated players
+    initDemoMode();
+    renderLoop();
+  }
+
+  function initDemoMode() {
+    document.getElementById('session-code').textContent = 'DEMO';
+    document.getElementById('player-count').textContent = '0';
+    
+    // Simulate players joining over time
+    const names = ['Alex','Sam','Jordan','Taylor','Casey','Morgan','Riley','Quinn','Avery','Blake'];
+    names.forEach((name, i) => {
+      setTimeout(() => {
+        const id = 'demo_'+i;
+        players[id] = {
+          id, name,
+          color: COLORS[i % COLORS.length],
+          shape: AVATAR_SHAPES[i % AVATAR_SHAPES.length],
+          x: 100 + Math.random() * (W - 200),
+          y: 150 + Math.random() * (H - 250),
+          vx: (Math.random()-0.5)*1.5,
+          vy: (Math.random()-0.5)*1.5,
+          phase: 'lobby',
+          pulse: Math.random()*Math.PI*2,
+          connected: true,
+        };
+        document.getElementById('player-count').textContent = Object.keys(players).length;
+        updatePlayerList();
+      }, i * 800);
+    });
+
+    // Auto-QR with demo URL
+    setTimeout(() => {
+      generateQR(PLAYER_URL + '?session=DEMO');
+    }, 500);
+  }
+
+  async function initSession() {
+    await set(ref(db, `sessions/${SESSION}`), {
+      code: SESSION,
+      phase: 'lobby',
+      level: 0,
+      realm: 'A',
+      createdAt: Date.now(),
+    });
+    document.getElementById('session-code').textContent = SESSION;
+    const playerUrl = PLAYER_URL + `?session=${SESSION}`;
+    generateQR(playerUrl);
+  }
+
+  function generateQR(url) {
+    document.getElementById('qr-url').textContent = url;
+    document.getElementById('qrcode').innerHTML = '';
+    new QRCode(document.getElementById('qrcode'), {
+      text: url,
+      width: 160,
+      height: 160,
+      colorDark: '#ffffff',
+      colorLight: '#0d0d18',
+      correctLevel: QRCode.CorrectLevel.M
+    });
+  }
+
+  function listenPlayers() {
+    onValue(ref(db, `sessions/${SESSION}/players`), snap => {
+      const data = snap.val() || {};
+      Object.entries(data).forEach(([id, p]) => {
+        if (!players[id]) {
+          players[id] = {
+            ...p, id,
+            x: 100 + Math.random()*(W-200),
+            y: 150 + Math.random()*(H-250),
+            vx: (Math.random()-0.5)*1.2,
+            vy: (Math.random()-0.5)*1.2,
+            pulse: Math.random()*Math.PI*2,
+          };
+        } else {
+          Object.assign(players[id], p);
+        }
+      });
+      // Remove disconnected
+      Object.keys(players).forEach(id => {
+        if (!data[id]) delete players[id];
+      });
+      document.getElementById('player-count').textContent = Object.keys(players).length;
+      updatePlayerList();
+    });
+  }
+
+  function listenResponses() {
+    if (!db) return;
+    onValue(ref(db, `sessions/${SESSION}/responses`), snap => {
+      responses = snap.val() || {};
+      updateResponseCount();
+    });
+  }
+
+  function updateResponseCount() {
+    const levelResponses = Object.values(responses).filter(r => r.level === gameState.level);
+    const total = Object.keys(players).length;
+    const received = levelResponses.length;
+    document.getElementById('response-count').textContent = `${received}/${total} responded`;
+    const pct = total > 0 ? (received/total)*100 : 0;
+    document.getElementById('response-bar').style.width = pct+'%';
+  }
+
+  function updatePlayerList() {
+    const list = document.getElementById('player-list');
+    list.innerHTML = Object.values(players).slice(0,12).map(p =>
+      `<div class="player-chip" style="--c:${p.color}">
+        <div class="chip-dot" style="background:${p.color}"></div>
+        ${p.name || 'Player'}
+      </div>`
+    ).join('') + (Object.keys(players).length > 12 ? `<div class="player-chip extra">+${Object.keys(players).length-12} more</div>` : '');
+  }
+
+  // ── GAME FLOW ──
+  window.startGame = async function() {
+    gameState.phase = 'playing';
+    gameState.level = 0;
+    gameState.taskStartTime = Date.now();
+    if (db) await update(ref(db, `sessions/${SESSION}`), { phase: 'playing', level: 0 });
+    document.getElementById('lobby-panel').style.display = 'none';
+    document.getElementById('game-panel').style.display = 'flex';
+    startLevel(0);
+  };
+
+  function startLevel(idx) {
+    const lv = LEVELS[idx];
+    gameState.level = idx;
+    gameState.taskStartTime = Date.now();
+    responses = {};
+    
+    document.getElementById('level-num').textContent = `TASK ${idx+1} OF ${LEVELS.length}`;
+    document.getElementById('level-instruction').textContent = lv.instruction;
+    document.getElementById('level-sub').textContent = lv.subInstruction;
+    document.getElementById('timer-display').textContent = lv.duration;
+    document.getElementById('response-count').textContent = `0/${Object.keys(players).length} responded`;
+    document.getElementById('response-bar').style.width = '0%';
+
+    if (db) update(ref(db, `sessions/${SESSION}`), {
+      phase: 'playing', level: idx,
+      instruction: lv.instruction,
+      taskType: lv.taskType,
+      duration: lv.duration,
+      startTime: Date.now(),
+    });
+
+    // Countdown
+    let remaining = lv.duration;
+    clearInterval(window._timer);
+    window._timer = setInterval(() => {
+      remaining--;
+      document.getElementById('timer-display').textContent = remaining;
+      if (remaining <= 0) {
+        clearInterval(window._timer);
+        endLevel(idx);
+      }
+    }, 1000);
+  }
+
+  function endLevel(idx) {
+    const lv = LEVELS[idx];
+    if (db) update(ref(db, `sessions/${SESSION}`), { phase: 'reveal', level: idx });
+    
+    // Show hidden question to players
+    if (db) update(ref(db, `sessions/${SESSION}`), {
+      hiddenQuestion: lv.hiddenQuestion,
+      phase: 'hidden_question',
+    });
+
+    setTimeout(() => showLevelReveal(idx), 8000);
+  }
+
+  function showLevelReveal(idx) {
+    const lv = LEVELS[idx];
+    const lvResponses = Object.values(responses).filter(r => r.level === idx);
+    
+    // Calculate stats
+    const yesCount = lvResponses.filter(r => r.sawHidden === true || r.hiddenAnswer === 'yes').length;
+    const total = Math.max(lvResponses.length, 1);
+    const missedPct = Math.round((1 - yesCount/total)*100);
+
+    levelResults.push({ level: idx, label: lv.revealLabel, missedPct, explanation: lv.revealExplanation });
+
+    // Show reveal overlay
+    document.getElementById('reveal-label').textContent = ''; // hidden until end
+    document.getElementById('reveal-explanation').textContent = lv.revealExplanation;
+    document.getElementById('reveal-missed').textContent = missedPct + '%';
+    document.getElementById('reveal-overlay').style.display = 'flex';
+
+    if (db) update(ref(db, `sessions/${SESSION}`), { phase: 'reveal_show', revealText: lv.revealExplanation });
+  }
+
+  window.nextLevel = function() {
+    document.getElementById('reveal-overlay').style.display = 'none';
+    const next = gameState.level + 1;
+    if (next >= LEVELS.length) {
+      showFinalResults();
+    } else {
+      startLevel(next);
+    }
+  };
+
+  function showFinalResults() {
+    document.getElementById('game-panel').style.display = 'none';
+    document.getElementById('results-panel').style.display = 'flex';
+    
+    const container = document.getElementById('results-breakdown');
+    container.innerHTML = levelResults.map((r, i) => `
+      <div class="result-row" style="animation-delay:${i*0.2}s">
+        <div class="result-left">
+          <div class="result-task">TASK ${i+1}</div>
+          <div class="result-concept">${r.label}</div>
+          <div class="result-explain">${r.explanation}</div>
+        </div>
+        <div class="result-stat">
+          <div class="result-pct" style="color:${r.missedPct > 60 ? '#FF6B6B' : r.missedPct > 30 ? '#FFD93D' : '#6BCB77'}">${r.missedPct}%</div>
+          <div class="result-stat-label">missed</div>
+        </div>
+      </div>
+    `).join('');
+
+    if (db) update(ref(db, `sessions/${SESSION}`), { phase: 'results', results: levelResults });
+  }
+
+  // ── RENDER ──
+  function resizeCanvas() {
+    canvas.width = W = canvas.clientWidth;
+    canvas.height = H = canvas.clientHeight;
+  }
+
+  function renderLoop() {
+    ctx.clearRect(0,0,W,H);
+    drawArenaBackground();
+    
+    Object.values(players).forEach(p => {
+      p.pulse = (p.pulse||0) + 0.04;
+      
+      if (gameState.phase === 'lobby') {
+        // Float gently
+        p.x += p.vx; p.y += p.vy;
+        if (p.x < 60 || p.x > W-60) p.vx *= -1;
+        if (p.y < 120 || p.y > H-80) p.vy *= -1;
+      }
+      
+      drawAvatar(p);
+    });
+
+    // Draw active game objects
+    if (gameState.phase === 'playing' || gameState.phase === 'lobby') {
+      drawGameObjects();
+    }
+
+    animFrame = requestAnimationFrame(renderLoop);
+  }
+
+  let hiddenShapeVisible = false;
+  let hiddenShapeTimer = 0;
+  let bgPatternPhase = 0;
+  let bgChangeCount = 0;
+  let whiteShapes = [];
+  let falseExit = null;
+  let realExit = null;
+  let sceneFlashed = false;
+
+  function drawGameObjects() {
+    const lv = LEVELS[gameState.level] || LEVELS[0];
+    const elapsed = (Date.now() - gameState.taskStartTime) / 1000;
+
+    if (lv.taskType === 'count') drawCountTask(elapsed, lv);
+    else if (lv.taskType === 'change') drawChangeTask(elapsed, lv);
+    else if (lv.taskType === 'navigate') drawNavigateTask(elapsed, lv);
+    else if (lv.taskType === 'dual') drawDualTask(elapsed, lv);
+  }
+
+  // White shapes + hidden green triangle
+  let countShapes = [];
+  function drawCountTask(elapsed, lv) {
+    const t = Date.now();
+
+    // Init shapes
+    if (countShapes.length === 0) {
+      for (let i = 0; i < 8; i++) {
+        countShapes.push({
+          x: 200+Math.random()*(W-400), y:200+Math.random()*(H-300),
+          r: 20+Math.random()*15,
+          vx: (Math.random()-0.5)*2.5, vy: (Math.random()-0.5)*2.5,
+          shape: Math.random()<0.5?'circle':'square',
+        });
+      }
+    }
+
+    // Center ring
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([8,8]);
+    ctx.beginPath(); ctx.arc(W/2,H/2,90,0,Math.PI*2); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    // White shapes
+    countShapes.forEach(s => {
+      s.x += s.vx; s.y += s.vy;
+      if(s.x<80||s.x>W-80) s.vx*=-1;
+      if(s.y<100||s.y>H-100) s.vy*=-1;
+      ctx.save();
+      ctx.fillStyle = 'rgba(240,240,255,0.85)';
+      ctx.shadowBlur = 12; ctx.shadowColor = 'rgba(200,200,255,0.4)';
+      if(s.shape==='circle'){
+        ctx.beginPath(); ctx.arc(s.x,s.y,s.r,0,Math.PI*2); ctx.fill();
+      } else {
+        ctx.beginPath(); ctx.rect(s.x-s.r,s.y-s.r,s.r*2,s.r*2); ctx.fill();
+      }
+      ctx.restore();
+    });
+
+    // Hidden green triangle (appears once between 8-12s, moves slowly)
+    const showAt = 10, hideAt = 14;
+    if (elapsed >= showAt && elapsed < hideAt) {
+      const prog = (elapsed - showAt)/(hideAt - showAt);
+      const hx = W*0.1 + prog*(W*0.8);
+      const hy = H*0.55;
+      ctx.save();
+      ctx.globalAlpha = 0.55;
+      ctx.fillStyle = '#6BCB77';
+      ctx.beginPath();
+      ctx.moveTo(hx, hy-18); ctx.lineTo(hx+16, hy+12); ctx.lineTo(hx-16, hy+12);
+      ctx.closePath(); ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // Change blindness task
+  let changeScene = null;
+  let flashTriggered = false;
+  function drawChangeTask(elapsed, lv) {
+    if (!changeScene) {
+      changeScene = {
+        objects: Array.from({length:6},(_,i)=>({
+          x: W*0.12+i*(W*0.15), y: H*0.5+Math.sin(i)*40,
+          r:22, color: COLORS[i], originalColor: COLORS[i],
+          changed: false, changeIdx: 2, // object at index 2 will change
+        })),
+        flashDone: false,
+      };
+    }
+
+    // Flash at 10 seconds
+    if (elapsed > 10 && !changeScene.flashDone) {
+      changeScene.flashDone = true;
+      // white flash overlay
+      ctx.save(); ctx.fillStyle='rgba(255,255,255,0.9)'; ctx.fillRect(0,0,W,H); ctx.restore();
+      // change the object color
+      changeScene.objects[2].color = '#FF6B6B'; // was something else
+      changeScene.objects[2].changed = true;
+    }
+
+    changeScene.objects.forEach((o,i) => {
+      ctx.save();
+      ctx.shadowBlur = 15; ctx.shadowColor = o.color+'66';
+      ctx.fillStyle = o.color;
+      ctx.beginPath(); ctx.arc(o.x, o.y, o.r*(0.9+Math.sin(Date.now()/500+i)*0.1), 0, Math.PI*2); ctx.fill();
+      ctx.restore();
+    });
+  }
+
+  // Navigate task (saliency trap)
+  function drawNavigateTask(elapsed, lv) {
+    // Big glowing fake exit
+    const fx=W*0.72, fy=H*0.25, fw=70, fh=95;
+    const pulse = 0.9+Math.sin(Date.now()/400)*0.1;
+    ctx.save();
+    ctx.shadowBlur=30+Math.sin(Date.now()/300)*10; ctx.shadowColor='#FFD93D';
+    ctx.fillStyle='rgba(255,200,50,0.9)';
+    ctx.strokeStyle='#FFD93D'; ctx.lineWidth=3;
+    ctx.beginPath(); ctx.rect(fx,fy,fw*pulse,fh); ctx.fill(); ctx.stroke();
+    ctx.fillStyle='rgba(0,0,0,0.8)';
+    ctx.font="bold 12px 'Space Mono'"; ctx.textAlign='center';
+    ctx.fillText('EXIT', fx+fw/2, fy+fh/2+4);
+    ctx.restore();
+
+    // Small dull real exit
+    const rx=W*0.1, ry=H*0.75, rw=28, rh=38;
+    ctx.save();
+    ctx.fillStyle='rgba(60,60,55,0.7)'; ctx.strokeStyle='rgba(90,90,80,0.5)'; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.rect(rx,ry,rw,rh); ctx.fill(); ctx.stroke();
+    if (elapsed > 30) { // hint appears late
+      ctx.fillStyle='rgba(107,203,119,0.4)';
+      ctx.font="9px 'Space Mono'"; ctx.textAlign='center';
+      ctx.fillText('exit', rx+rw/2, ry+rh+12);
+    }
+    ctx.restore();
+
+    // Decoy platforms
+    [0.2,0.35,0.5].forEach((xf,i) => {
+      ctx.fillStyle=`rgba(255,255,255,0.07)`;
+      ctx.fillRect(W*xf, H*(0.55+i*0.08), W*0.1, 8);
+    });
+  }
+
+  // Dual task
+  let dualDots=[]; let bgPatternState=0; let bgChangeTimes=[15,30,45];
+  function drawDualTask(elapsed, lv) {
+    if(dualDots.length===0) {
+      for(let i=0;i<12;i++) dualDots.push({
+        x:100+Math.random()*(W-200),y:150+Math.random()*(H-250),
+        vx:(Math.random()-0.5)*3,vy:(Math.random()-0.5)*3,
+        r:14,color:'rgba(200,200,255,0.8)'
+      });
+    }
+
+    // Background pattern (changes silently)
+    const patternPhase = bgChangeTimes.filter(t=>elapsed>=t).length;
+    const patterns = [
+      ()=>{ for(let i=0;i<8;i++) for(let j=0;j<6;j++) {
+        ctx.fillStyle=`rgba(255,255,255,${0.015+(i+j)%2*0.01})`;
+        ctx.fillRect(i*W/8,j*H/6,W/8,H/6);
+      }},
+      ()=>{ for(let i=0;i<12;i++) {
+        ctx.save(); ctx.strokeStyle=`rgba(74,158,255,0.06)`; ctx.lineWidth=1;
+        ctx.beginPath(); ctx.arc(W/2,H/2,(i+1)*60,0,Math.PI*2); ctx.stroke(); ctx.restore();
+      }},
+      ()=>{ for(let i=0;i<6;i++) {
+        ctx.save(); ctx.strokeStyle=`rgba(255,107,53,0.05)`; ctx.lineWidth=1;
+        ctx.beginPath(); ctx.moveTo(i*W/5,0); ctx.lineTo(W-i*W/5,H); ctx.stroke(); ctx.restore();
+      }},
+      ()=>{ for(let i=0;i<8;i++) for(let j=0;j<6;j++) {
+        if((i+j)%3===0){ctx.fillStyle='rgba(107,203,119,0.025)'; ctx.fillRect(i*W/8,j*H/6,W/8,H/6);}
+      }},
+    ];
+    if(patterns[patternPhase]) patterns[patternPhase]();
+
+    dualDots.forEach(d=>{
+      d.x+=d.vx; d.y+=d.vy;
+      if(d.x<60||d.x>W-60)d.vx*=-1; if(d.y<100||d.y>H-100)d.vy*=-1;
+      ctx.save(); ctx.shadowBlur=10; ctx.shadowColor='rgba(200,200,255,0.4)';
+      ctx.fillStyle=d.color; ctx.beginPath(); ctx.arc(d.x,d.y,d.r,0,Math.PI*2); ctx.fill();
+      ctx.restore();
+    });
+  }
+
+  function drawArenaBackground() {
+    const g = ctx.createLinearGradient(0,0,W,H);
+    g.addColorStop(0,'#06060f'); g.addColorStop(1,'#0d0d1f');
+    ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+
+    // Subtle grid
+    ctx.save();
+    ctx.strokeStyle='rgba(255,255,255,0.025)'; ctx.lineWidth=1;
+    for(let x=0;x<W;x+=80){ ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H); ctx.stroke(); }
+    for(let y=0;y<H;y+=80){ ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke(); }
+    ctx.restore();
+  }
+
+  function drawAvatar(p) {
+    const t = Date.now();
+    const ps = 0.92 + Math.sin(p.pulse)*0.08;
+    const r = 22 * ps;
+
+    ctx.save();
+    ctx.shadowBlur = 18; ctx.shadowColor = p.color+'88';
+
+    // Shape
+    ctx.fillStyle = p.color;
+    const shape = p.shape || 'circle';
+    ctx.beginPath();
+    if(shape==='circle') {
+      ctx.arc(p.x, p.y, r, 0, Math.PI*2);
+    } else if(shape==='square') {
+      ctx.rect(p.x-r, p.y-r, r*2, r*2);
+    } else if(shape==='triangle') {
+      ctx.moveTo(p.x, p.y-r); ctx.lineTo(p.x+r, p.y+r); ctx.lineTo(p.x-r, p.y+r); ctx.closePath();
+    } else if(shape==='diamond') {
+      ctx.moveTo(p.x, p.y-r); ctx.lineTo(p.x+r, p.y); ctx.lineTo(p.x, p.y+r); ctx.lineTo(p.x-r, p.y); ctx.closePath();
+    } else {
+      ctx.arc(p.x, p.y, r, 0, Math.PI*2);
+    }
+    ctx.fill();
+
+    // Name tag
+    ctx.fillStyle = 'rgba(0,0,0,0.75)';
+    const nameW = ctx.measureText(p.name||'?').width + 10;
+    ctx.beginPath(); ctx.roundRect(p.x - nameW/2, p.y + r + 4, nameW, 16, 4); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.font = "10px 'Space Mono'";
+    ctx.textAlign = 'center';
+    ctx.fillText((p.name||'?').substring(0,8), p.x, p.y + r + 15);
+    ctx.restore();
+  }
+</script>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#06060f;--surface:#0d0d1f;--border:rgba(255,255,255,0.08);
+  --accent:#FF6B6B;--accent2:#4D96FF;--text:#f0f0f0;--muted:#555;
+}
+body{background:var(--bg);color:var(--text);font-family:'Space Mono',monospace;overflow:hidden;height:100vh;width:100vw}
+
+#arena{position:fixed;inset:0;width:100%;height:100%;z-index:0}
+
+/* OVERLAY PANELS */
+.panel{position:relative;z-index:10;pointer-events:none}
+
+/* TOP BAR */
+#topbar{
+  position:fixed;top:0;left:0;right:0;z-index:20;
+  display:flex;align-items:center;justify-content:space-between;
+  padding:0.75rem 2rem;
+  background:rgba(6,6,15,0.85);
+  border-bottom:1px solid var(--border);
+  backdrop-filter:blur(12px);
+}
+.topbar-left{display:flex;align-items:center;gap:1.5rem}
+.logo{font-family:'Syne',sans-serif;font-size:1.1rem;font-weight:800;
+  background:linear-gradient(90deg,var(--accent),var(--accent2));
+  -webkit-background-clip:text;-webkit-text-fill-color:transparent}
+.session-pill{
+  padding:0.3rem 1rem;border-radius:50px;
+  background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.1);
+  font-size:0.75rem;letter-spacing:0.15em;color:#aaa;
+}
+.session-pill span{color:white;font-weight:700}
+.player-count-badge{
+  padding:0.3rem 0.8rem;border-radius:50px;
+  background:rgba(107,203,119,0.15);border:1px solid rgba(107,203,119,0.3);
+  font-size:0.75rem;color:#6BCB77;
+}
+
+/* LOBBY PANEL */
+#lobby-panel{
+  position:fixed;top:0;left:0;right:0;bottom:0;z-index:15;
+  display:flex;align-items:center;justify-content:space-between;
+  padding:5rem 4rem 3rem;
+  pointer-events:all;
+}
+.lobby-left{flex:1;max-width:500px}
+.lobby-right{display:flex;flex-direction:column;align-items:center;gap:1.5rem}
+
+.big-title{
+  font-family:'Syne',sans-serif;font-size:clamp(3rem,6vw,5.5rem);font-weight:800;
+  line-height:0.95;margin-bottom:1.5rem;
+  background:linear-gradient(135deg,#fff 0%,rgba(255,255,255,0.5) 100%);
+  -webkit-background-clip:text;-webkit-text-fill-color:transparent;
+}
+.big-title em{
+  background:linear-gradient(90deg,var(--accent),var(--accent2));
+  -webkit-background-clip:text;-webkit-text-fill-color:transparent;
+  font-style:normal;
+}
+.lobby-desc{color:#777;font-size:0.85rem;line-height:1.8;margin-bottom:2rem;font-family:'Syne',sans-serif;font-weight:400}
+
+.qr-box{
+  background:rgba(13,13,31,0.95);
+  border:1px solid rgba(255,255,255,0.1);
+  border-radius:20px;padding:1.5rem;
+  display:flex;flex-direction:column;align-items:center;gap:1rem;
+  box-shadow:0 0 60px rgba(77,150,255,0.08);
+  min-width:220px;
+}
+.qr-label{font-size:0.7rem;letter-spacing:0.2em;color:#555;text-transform:uppercase}
+#qrcode canvas,#qrcode img{border-radius:8px}
+.qr-url{font-size:0.6rem;color:#444;max-width:200px;text-align:center;word-break:break-all}
+
+.players-waiting{
+  background:rgba(13,13,31,0.9);border:1px solid var(--border);
+  border-radius:16px;padding:1.5rem;max-width:380px;
+}
+.players-waiting h3{font-size:0.7rem;letter-spacing:0.2em;color:#555;margin-bottom:1rem}
+#player-list{display:flex;flex-wrap:wrap;gap:0.5rem;min-height:40px}
+.player-chip{
+  display:flex;align-items:center;gap:0.4rem;
+  padding:0.25rem 0.7rem;border-radius:50px;
+  background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);
+  font-size:0.7rem;color:#ccc;
+}
+.chip-dot{width:7px;height:7px;border-radius:50%}
+.player-chip.extra{color:#555;border-color:transparent}
+
+.start-btn{
+  font-family:'Syne',sans-serif;font-weight:800;font-size:1rem;
+  letter-spacing:0.05em;padding:1rem 3rem;
+  border:none;border-radius:50px;cursor:pointer;
+  background:linear-gradient(135deg,var(--accent),var(--accent2));
+  color:white;transition:all 0.2s;
+  box-shadow:0 4px 30px rgba(255,107,107,0.3);
+  pointer-events:all;
+}
+.start-btn:hover{transform:translateY(-2px) scale(1.03);box-shadow:0 8px 40px rgba(255,107,107,0.4)}
+
+/* GAME PANEL */
+#game-panel{
+  position:fixed;top:60px;left:0;right:0;bottom:0;z-index:15;
+  display:none;flex-direction:column;
+  pointer-events:all;
+}
+.task-header{
+  padding:1rem 2rem;
+  background:rgba(6,6,15,0.9);
+  border-bottom:1px solid var(--border);
+  backdrop-filter:blur(12px);
+  display:flex;align-items:center;justify-content:space-between;gap:2rem;
+}
+.task-left{flex:1}
+.level-num{font-size:0.65rem;letter-spacing:0.25em;color:#555;margin-bottom:0.4rem}
+.level-instruction{font-family:'Syne',sans-serif;font-size:1.1rem;font-weight:700;color:white}
+.level-sub{font-size:0.75rem;color:#777;margin-top:0.25rem}
+.task-right{display:flex;align-items:center;gap:2rem;flex-shrink:0}
+
+.timer-ring{
+  width:70px;height:70px;position:relative;
+  display:flex;align-items:center;justify-content:center;
+}
+.timer-ring-svg{position:absolute;inset:0;transform:rotate(-90deg)}
+.timer-ring-bg{fill:none;stroke:rgba(255,255,255,0.06);stroke-width:4}
+.timer-ring-fill{fill:none;stroke:var(--accent);stroke-width:4;stroke-linecap:round;
+  stroke-dasharray:188;stroke-dashoffset:0;transition:stroke-dashoffset 1s linear}
+#timer-display{font-family:'Syne',sans-serif;font-size:1.3rem;font-weight:800}
+
+.response-box{text-align:right}
+#response-count{font-size:0.75rem;color:#777;margin-bottom:0.4rem}
+.response-track{width:120px;height:4px;background:rgba(255,255,255,0.08);border-radius:2px}
+#response-bar{height:100%;background:var(--accent2);border-radius:2px;transition:width 0.3s}
+
+/* REVEAL OVERLAY */
+#reveal-overlay{
+  position:fixed;inset:0;z-index:50;
+  background:rgba(6,6,15,0.95);backdrop-filter:blur(20px);
+  display:none;align-items:center;justify-content:center;
+  padding:2rem;
+}
+.reveal-card{
+  max-width:700px;width:100%;
+  background:rgba(13,13,31,0.95);
+  border:1px solid rgba(255,255,255,0.1);
+  border-radius:24px;padding:3rem;
+  text-align:center;
+}
+.reveal-badge{
+  display:inline-block;padding:0.4rem 1.2rem;border-radius:50px;
+  background:rgba(255,107,107,0.15);border:1px solid rgba(255,107,107,0.3);
+  font-size:0.7rem;letter-spacing:0.2em;color:var(--accent);margin-bottom:1.5rem;
+}
+.missed-stat{font-family:'Syne',sans-serif;font-size:5rem;font-weight:800;
+  background:linear-gradient(135deg,var(--accent),var(--accent2));
+  -webkit-background-clip:text;-webkit-text-fill-color:transparent;line-height:1}
+.missed-label{color:#555;font-size:0.8rem;letter-spacing:0.15em;margin-bottom:1.5rem}
+#reveal-explanation{color:#aaa;font-size:0.95rem;line-height:1.8;margin-bottom:2rem;font-family:'Syne',sans-serif}
+.reveal-next-btn{
+  font-family:'Syne',sans-serif;font-weight:800;
+  padding:0.8rem 2.5rem;border-radius:50px;border:none;
+  background:linear-gradient(135deg,var(--accent),var(--accent2));
+  color:white;cursor:pointer;font-size:0.9rem;transition:all 0.2s;
+}
+.reveal-next-btn:hover{transform:scale(1.03)}
+
+/* RESULTS PANEL */
+#results-panel{
+  position:fixed;inset:0;z-index:60;
+  background:rgba(6,6,15,0.98);
+  display:none;flex-direction:column;align-items:center;justify-content:center;
+  padding:2rem;overflow-y:auto;
+}
+.results-title{font-family:'Syne',sans-serif;font-size:2.5rem;font-weight:800;text-align:center;margin-bottom:0.5rem}
+.results-sub{color:#555;font-size:0.8rem;letter-spacing:0.2em;text-align:center;margin-bottom:3rem}
+#results-breakdown{width:100%;max-width:800px;display:flex;flex-direction:column;gap:1.5rem}
+.result-row{
+  display:flex;align-items:flex-start;gap:2rem;
+  background:rgba(255,255,255,0.03);border:1px solid var(--border);
+  border-radius:16px;padding:1.5rem 2rem;
+  animation:slideIn 0.5s ease-out both;
+}
+@keyframes slideIn{from{opacity:0;transform:translateY(20px)}to{opacity:1;transform:none}}
+.result-left{flex:1}
+.result-task{font-size:0.65rem;letter-spacing:0.2em;color:#444;margin-bottom:0.3rem}
+.result-concept{font-family:'Syne',sans-serif;font-size:1.1rem;font-weight:700;color:white;margin-bottom:0.5rem}
+.result-explain{font-size:0.8rem;color:#666;line-height:1.7}
+.result-stat{text-align:center;flex-shrink:0;min-width:80px}
+.result-pct{font-family:'Syne',sans-serif;font-size:2rem;font-weight:800;line-height:1}
+.result-stat-label{font-size:0.65rem;color:#444;letter-spacing:0.1em;margin-top:0.2rem}
+
+/* FIREBASE NOTICE */
+#firebase-notice{
+  position:fixed;bottom:1rem;left:50%;transform:translateX(-50%);
+  z-index:100;background:rgba(255,150,43,0.15);
+  border:1px solid rgba(255,150,43,0.3);border-radius:12px;
+  padding:0.75rem 1.5rem;font-size:0.75rem;color:#FF922B;
+  display:none;align-items:center;gap:0.75rem;max-width:600px;text-align:center;
+}
+</style>
+</head>
+<body>
+<canvas id="arena"></canvas>
+
+<div id="topbar">
+  <div class="topbar-left">
+    <div class="logo">PARALLEL REALMS</div>
+    <div class="session-pill">SESSION <span id="session-code">----</span></div>
+    <div class="player-count-badge">👥 <span id="player-count">0</span> connected</div>
+  </div>
+  <div id="response-area" style="display:none">
+    <div class="response-box">
+      <div id="response-count">0/0 responded</div>
+      <div class="response-track"><div id="response-bar" style="width:0%"></div></div>
+    </div>
+  </div>
+</div>
+
+<!-- LOBBY -->
+<div id="lobby-panel">
+  <div class="lobby-left">
+    <div class="big-title">A <em>Live</em><br>Cognitive<br>Experiment</div>
+    <div class="lobby-desc">
+      You're about to take part in 4 short tasks.<br>
+      Each one is designed to test something about how your mind works.<br>
+      No prior knowledge needed — just follow the instructions.
+    </div>
+    <div class="players-waiting">
+      <h3>PLAYERS IN SESSION</h3>
+      <div id="player-list"><span style="color:#333;font-size:0.75rem">Waiting for players to join...</span></div>
+    </div>
+    <br>
+    <button class="start-btn" onclick="startGame()">▶ BEGIN EXPERIMENT</button>
+  </div>
+  <div class="lobby-right">
+    <div class="qr-box">
+      <div class="qr-label">Scan to join</div>
+      <div id="qrcode"></div>
+      <div class="qr-label">or visit</div>
+      <div class="qr-url" id="qr-url">loading...</div>
+    </div>
+    <div style="font-size:0.7rem;color:#333;text-align:center">Players see their avatar appear on screen when they join</div>
+  </div>
+</div>
+
+<!-- GAME PANEL -->
+<div id="game-panel">
+  <div class="task-header">
+    <div class="task-left">
+      <div class="level-num" id="level-num">TASK 1 OF 4</div>
+      <div class="level-instruction" id="level-instruction">Task loading...</div>
+      <div class="level-sub" id="level-sub"></div>
+    </div>
+    <div class="task-right">
+      <div class="timer-ring">
+        <svg class="timer-ring-svg" viewBox="0 0 70 70">
+          <circle class="timer-ring-bg" cx="35" cy="35" r="30"/>
+          <circle class="timer-ring-fill" id="timer-fill" cx="35" cy="35" r="30"/>
+        </svg>
+        <div id="timer-display">45</div>
+      </div>
+      <div class="response-box">
+        <div id="response-count">0/0 responded</div>
+        <div class="response-track"><div id="response-bar" style="width:0%"></div></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- REVEAL OVERLAY -->
+<div id="reveal-overlay">
+  <div class="reveal-card">
+    <div class="reveal-badge">TASK COMPLETE</div>
+    <div class="missed-stat" id="reveal-missed">--</div>
+    <div class="missed-label">OF PLAYERS MISSED IT</div>
+    <div id="reveal-explanation"></div>
+    <div id="reveal-label" style="font-size:0.7rem;color:#333;margin-bottom:1.5rem"></div>
+    <button class="reveal-next-btn" onclick="nextLevel()">Continue →</button>
+  </div>
+</div>
+
+<!-- RESULTS PANEL -->
+<div id="results-panel">
+  <div class="results-title">Experiment Complete</div>
+  <div class="results-sub">HERE'S WHAT WE WERE ACTUALLY TESTING</div>
+  <div id="results-breakdown"></div>
+</div>
+
+<div id="firebase-notice">
+  ⚠️ <strong>Demo Mode:</strong> Firebase not configured. To enable real multiplayer, replace the firebaseConfig at the top of this file with your own from <strong>console.firebase.google.com</strong> (free). Running with simulated players.
+</div>
+</body>
+</html>
